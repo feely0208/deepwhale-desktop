@@ -15,18 +15,21 @@
 name: Build Lawyer (Win/Linux/macOS)
 
 on:
-  workflow_dispatch: {}
-  push:
-    branches: [main]
-    paths:
-      - 'lawyer/**'
-      - '.github/workflows/lawyer-build.yml'
+  # 只在手动触发时构建：绝不让 push 自动跑矩阵（macOS 计费 ×10）
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: '构建哪个平台（测试选 win；正式发版选 all；mac 建议本机 npm run pack:mac）'
+        type: choice
+        options: [win, linux, mac, all]
+        default: win
 
 permissions:
   contents: read
 
 jobs:
   build-mac:
+    if: inputs.platform == 'all' || inputs.platform == 'mac'
     name: 构建 macOS (zip, ad-hoc 签名)
     runs-on: macos-latest
     defaults:
@@ -159,6 +162,7 @@ jobs:
           if-no-files-found: error
 
   build-win:
+    if: inputs.platform == 'all' || inputs.platform == 'win'
     name: 构建 Windows (NSIS)
     runs-on: windows-latest
     defaults:
@@ -213,6 +217,7 @@ jobs:
           if-no-files-found: error
 
   build-linux:
+    if: inputs.platform == 'all' || inputs.platform == 'linux'
     name: 构建 Linux (AppImage + deb)
     runs-on: ubuntu-latest
     defaults:
@@ -276,6 +281,7 @@ jobs:
   # 标签用 `lawyer-v<version>`，与壳的 `v<version>` 区分开，互不干扰：
   # 壳的自动更新读的是 GitHub 的 Latest，律师端不使用该通道。
   release:
+    if: inputs.platform == 'all'
     name: 汇总三平台产物并发布（预发布）
     needs: [build-mac, build-win, build-linux]
     runs-on: ubuntu-latest

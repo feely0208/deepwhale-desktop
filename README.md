@@ -42,7 +42,7 @@
 |---|---|---|
 | **Android（APK）** | ✅ 已发布 v1.1.2 | [GitHub Releases](https://github.com/feely0208/deepwhale-mobile/releases/latest) · [官网直连](https://deepwhale.org.cn/dl/mobile-apk) |
 | **HarmonyOS 4.x 及以下** | ✅ 可装同一 APK | 同上 |
-| **HarmonyOS NEXT 原生版** | ⏳ **备案中**（应用市场审核） | [说明仓库](https://github.com/feely0208/deepwhale-mobile-harmony)，上架后在此更新 |
+| **HarmonyOS NEXT 原生版** | ✅ **已上架** | [华为应用市场](https://appgallery.huawei.com/app/detail?id=org.deepwhale.mobile) · [官网鸿蒙专区](https://deepwhale.org.cn/harmony.html) |
 
 **手机端使用（三步）**
 

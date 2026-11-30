@@ -53,7 +53,7 @@
 > 不需要公网 IP、不用自己配 nginx/frp：桌面端内置网关与自建中继，局域网直连、外出走中继。
 > 完整功能 → [deepwhale-mobile 仓库](https://github.com/feely0208/deepwhale-mobile) · [官网手机端介绍](https://deepwhale.org.cn/mobile.html) · [使用指南](https://deepwhale.org.cn/mobile-guide.html)
 
-## 🔌 DSH 插件（37 个 · 免费开源 MIT）
+## 🔌 DSH 插件（156 个 · 免费开源 MIT）
 
 每个插件各管一件事，装在**任意支持 DSH 的载体**上，不绑定桌面端：
 

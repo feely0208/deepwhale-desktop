@@ -281,11 +281,13 @@ jobs:
   # 标签用 `lawyer-v<version>`，与壳的 `v<version>` 区分开，互不干扰：
   # 壳的自动更新读的是 GitHub 的 Latest，律师端不使用该通道。
   release:
-    if: inputs.platform == 'all'
+    # 2026-12-02：原来这里写了两个 `if:`（platform==all 与 ref==main），
+    # YAML 重复键 → GitHub 整份判无效，这个工作流一直无法手动触发，
+    # 每次 push 只留一条以文件名为标题的失败记录。合并成一条。
+    if: inputs.platform == 'all' && github.ref == 'refs/heads/main'
     name: 汇总三平台产物并发布（预发布）
     needs: [build-mac, build-win, build-linux]
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
     permissions:
       contents: write
       # 需要显式触发 sync-downloads（见文件末尾那一步）

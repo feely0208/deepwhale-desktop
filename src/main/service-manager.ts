@@ -78,6 +78,21 @@ export interface ServiceOptions {
   /** 子进程退出回调 */
   onExit?: (code: number | null) => void;
   /**
+   * 运行时输出落盘目录（2026-11-20）：界面报错常常只有一句泛化提示，
+   * 真正的错误在 DSH 的 stderr 里 —— 落盘后用户报障才有现场可查。
+   */
+  logsDir?: string;
+  /**
+   * 当前壳 / 随包运行时的版本（2026-11-20）。
+   *
+   * 为什么必须比对：旧逻辑「端口有 HTTP 响应就复用」。升级后**上一版遗留下来的
+   * DSH 进程**还占着 3095，新壳于是复用了旧内核 —— 表现是「壳显示 1.0.64，
+   * 界面里跑的却是旧版」：手机端页面显示旧版本号、原生打开等行为仍是旧的。
+   * 有了这两个值，端口虽然通，但版本对不上就杀掉重拉。
+   */
+  appVersion?: string;
+  runtimeVersion?: string;
+  /**
    * 随包 DSH 运行时入口（`…/dsh-runtime/node_modules/@deepseek-ai/dsh/lib/bin.js`）。
    * 存在时优先用它：以 Electron 自带的 Node 拉起（ELECTRON_RUN_AS_NODE），
    * 用户机器上无需安装 Node.js、无需 npx、无需联网下载。
@@ -107,6 +122,10 @@ export class ServiceManager extends EventEmitter {
   private stopping = false;
   private port: number;
   private recentOutput: string[] = [];
+  /** 运行时输出落盘目录（主进程传入 app.getPath('logs')；缺省退回临时目录） */
+  private get logDir(): string {
+    return this.options.logsDir ?? path.join(os.tmpdir(), 'deepwhale-logs');
+  }
   /** DSH 宣布的服务地址（如 http://127.0.0.1:8080），拿不到时为 null */
   private webBase: string | null = null;
   /** DSH 的访问令牌（手机端网关用它在服务端建立会话） */
@@ -146,7 +165,14 @@ export class ServiceManager extends EventEmitter {
   async ensureReady(): Promise<void> {
     if (this.stopping) throw new Error('正在停止，无法启动服务');
     const ready = await this.isPortReady();
-    if (ready) return; // 复用已有实例
+    if (ready && (await this.isReusableRunningInstance())) return; // 复用「同一版」的实例
+    if (ready) {
+      // 端口通，但不是我们这一版（升级后遗留的旧 DSH）→ 杀掉重拉，避免"表新实旧"
+      console.warn(
+        `[service] 端口 ${this.port} 上跑的不是当前版本（壳 ${this.options.appVersion ?? '?'} / 运行时 ${this.options.runtimeVersion ?? '?'}），重新拉起`,
+      );
+      await this.killStaleListener();
+    }
 
     // ⚠️ 重试/二次启动前，先把上一个子进程收掉（2026-10-14 用户日志的形状）：
     //    原来这里直接 spawn，于是"重试"会在**同一个端口上再拉一个 DSH** ——
@@ -261,6 +287,89 @@ export class ServiceManager extends EventEmitter {
     this.child = null;
   }
 
+  /**
+   * 端口上那个实例，是不是「我们这一版」？（2026-11-20）
+   *
+   * 判据：它自报的运行时版本 == 本壳随包版本。DSH 的 `/api` 里没有版本端点，
+   * 所以用我们自己的手机端插件路由 `/mobile/api/whatsnew` —— 它返回的 appVersion
+   * 来自**那个进程**的 app.asar/package.json，正好能区分"哪一版在跑"。
+   * 拿不到（旧版没这条路由）→ 视为旧实例。
+   */
+  private async isReusableRunningInstance(): Promise<boolean> {
+    const want = String(this.options.appVersion ?? '').trim();
+    if (!want) return true; // 没给版本信息就沿用老行为
+    try {
+      const body = await new Promise<string>((resolve, reject) => {
+        const req = http.get(
+          { host: '127.0.0.1', port: this.port, path: '/mobile/api/whatsnew', timeout: 2500 },
+          (res) => {
+            let b = '';
+            res.on('data', (c: Buffer) => (b += c.toString('utf-8')));
+            res.on('end', () => resolve(b));
+          },
+        );
+        req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+        req.on('error', reject);
+      });
+      const parsed = JSON.parse(body) as { appVersion?: string };
+      return String(parsed.appVersion ?? '') === want;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 杀掉占着端口的旧 DSH（升级遗留）。
+   *
+   * 先试自己的子进程；不是自己的（上次会话遗留的孤儿）就按端口找 PID 再杀 ——
+   * 只在这个端口确实应答了**我们的**手机端路由时才动手（避免误杀别的程序）。
+   */
+  private async killStaleListener(): Promise<void> {
+    if (this.child) {
+      await this.reapChildIfRunning();
+      return;
+    }
+    const pid = await this.pidListeningOnPort(this.port);
+    if (!pid) return;
+    try {
+      await killTree(pid, 'SIGKILL');
+      console.warn(`[service] 已结束占用端口 ${this.port} 的旧实例（pid ${pid}）`);
+      // 等端口真正释放
+      for (let i = 0; i < 20; i += 1) {
+        if (!(await this.isPortReady())) return;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    } catch (e) {
+      console.warn('[service] 结束旧实例失败（继续尝试启动）:', e);
+    }
+  }
+
+  /** 按端口找监听进程 PID（跨平台，失败返回 null）。 */
+  private async pidListeningOnPort(port: number): Promise<number | null> {
+    const { execFile } = await import('child_process');
+    const run = (cmd: string, args: string[]): Promise<string> =>
+      new Promise((resolve) => {
+        execFile(cmd, args, { windowsHide: true, timeout: 5000 }, (err, out) => resolve(String(out ?? '')));
+      });
+    try {
+      if (process.platform === 'win32') {
+        const out = await run('netstat', ['-ano', '-p', 'tcp']);
+        for (const line of out.split(/\r?\n/)) {
+          if (!line.includes(`:${port}`) || !/LISTENING/i.test(line)) continue;
+          const parts = line.trim().split(/\s+/);
+          const pid = Number(parts[parts.length - 1]);
+          if (Number.isFinite(pid) && pid > 0) return pid;
+        }
+        return null;
+      }
+      const out = await run('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t']);
+      const pid = Number(out.trim().split(/\s+/)[0]);
+      return Number.isFinite(pid) && pid > 0 ? pid : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** 探测端口是否已有 Web 服务（任意 HTTP 响应即视为就绪） */
   private isPortReady(): Promise<boolean> {
     return new Promise((resolve) => {
@@ -313,6 +422,22 @@ export class ServiceManager extends EventEmitter {
       }
     }
 
+    // Windows：绝不接受 PATH 里没有系统目录（2026-11-20 用户实测根因）
+    // 更新器/自重启链可能把继承的 PATH 裁掉，只剩 runtime-bin —— 于是 DSH 里
+    // `execFile('explorer.exe')` 直接 ENOENT，「显示文件位置」「打开方式」全失败。
+    if (process.platform === 'win32') {
+      const root = process.env.SystemRoot ?? 'C:\\Windows';
+      const mustHave = [path.join(root, 'System32'), root];
+      const current = (env.PATH ?? '').split(path.delimiter).filter(Boolean);
+      // 反向插入，保证 System32 排在 Windows 目录之前
+      for (const d of mustHave.reverse()) {
+        if (!current.some((x) => x.toLowerCase() === d.toLowerCase())) current.unshift(d);
+      }
+      env.PATH = current.join(path.delimiter);
+    }
+    // 排查用：以后这类问题一眼可见（含 Windows 是否带上了 System32）
+    console.log('[service] PATH=' + String(env.PATH ?? ''));
+
     // 随包 DSH 运行时优先：用户机器上无需 Node.js / npx / 联网
     if (this.options.bundledBin) {
       this.spawnBundled(env, this.options.bundledBin);
@@ -350,7 +475,10 @@ export class ServiceManager extends EventEmitter {
     // 把可执行文件所在目录补进子进程 PATH（node 与 npx 通常同目录）。
     const exeDir = path.dirname(resolved);
     if (exeDir && exeDir !== '.') {
-      env.PATH = env.PATH ? `${exeDir}:${env.PATH}` : exeDir;
+      // Windows 分隔符是 `;`，用 `:` 会把整条 PATH 拼坏（2026-11-20）
+      env.PATH = env.PATH
+        ? `${exeDir}${path.delimiter}${env.PATH}`
+        : `${exeDir}${path.delimiter}${process.env.PATH ?? ''}`;
     }
     console.log(`[service] 启动 DSH: ${this.command}（可执行文件: ${resolved}）`);
     this.child = spawn(exec, args, {
@@ -452,6 +580,23 @@ export class ServiceManager extends EventEmitter {
 
   private handleOutput(chunk: Buffer): void {
     const text = chunk.toString('utf-8');
+    // 2026-11-20：把运行时输出**落盘**一份（<userData>/logs/dsh.log，超 2MB 轮转）。
+    // 起因：Windows「显示文件位置」等界面报错只给一句泛化提示，真正的错误在 DSH 的 stderr 里，
+    // 而以前只留在内存环形缓冲（重启即失）→ 用户报障时我们拿不到现场，只能猜。
+    // 只落本地、不上传；令牌类字符串打码。
+    try {
+      const line = text.replace(/token=[A-Za-z0-9_-]{8,}/g, 'token=***').replace(/\r?\n+/g, '\n');
+      if (line.trim()) {
+        fs.mkdirSync(this.logDir ?? '', { recursive: true });
+        fs.appendFileSync(path.join(this.logDir ?? '.', 'dsh.log'), line + (line.endsWith('\n') ? '' : '\n'));
+        const st = fs.statSync(path.join(this.logDir ?? '.', 'dsh.log'));
+        if (st.size > 2 * 1024 * 1024) {
+          fs.renameSync(path.join(this.logDir ?? '.', 'dsh.log'), path.join(this.logDir ?? '.', 'dsh.log.1'));
+        }
+      }
+    } catch {
+      /* 落盘失败不影响任何功能 */
+    }
     for (const line of text.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed) continue;

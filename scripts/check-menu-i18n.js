@@ -35,7 +35,8 @@ const ROOT = path.resolve(__dirname, '..');
 /** 需要检查的文件：各自把菜单写在不同地方 */
 const TARGETS = [
   { file: 'src/main/tray.ts', mustSetMenu: false, note: '深鲸壳菜单模板' },
-  { file: 'lawyer/main.js', mustSetMenu: true, note: '律师端菜单' },
+  // 公开仓不含 lawyer/（付费源码在私有仓）→ 文件不存在时跳过，不影响发版
+  { file: 'lawyer/main.js', mustSetMenu: true, note: '律师端菜单', optional: true },
 ];
 
 /** 允许出现在 label 里的非中文：品牌名、版本号、型号等 */
@@ -46,6 +47,7 @@ const problems = [];
 for (const target of TARGETS) {
   const full = path.join(ROOT, target.file);
   if (!fs.existsSync(full)) {
+    if (target.optional) continue;
     problems.push(`${target.file}：文件不存在`);
     continue;
   }

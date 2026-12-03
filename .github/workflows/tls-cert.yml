@@ -128,21 +128,22 @@ jobs:
             --name "deepwhale-le-$(date -u +%Y%m%d)"
 
       # ── 验证：从公网确认 HTTPS 真的生效 ──────────────────────────
-      - name: ⑤ 验证 HTTPS
+      - name: ⑤ 验证 HTTPS（看证书，不看静态文件）
         if: steps.need.outputs.renew == 'yes' && (github.event_name != 'workflow_dispatch' || inputs.mode == 'renew')
         run: |
           set -e
           echo "等待 CDN 证书配置生效…"
           ok=0
-          for i in $(seq 1 12); do
+          for i in $(seq 1 18); do
             sleep 10
-            if out=$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "https://$DOMAIN/_verify/verify.txt" 2>&1); then
-              [ "$out" = "200" ] && { ok=1; break; }
+            if echo | openssl s_client -connect "$DOMAIN:443" -servername "$DOMAIN" 2>/dev/null \
+               | openssl x509 -noout -checkend $((80*86400)) >/dev/null 2>&1; then
+              ok=1; break
             fi
-            echo "  第 $i 次：尚未生效（${out}）"
+            echo "  第 $i 次：证书尚未切到新签发（CDN 配置生效中）"
           done
-          [ "$ok" = "1" ] || { echo "::error::HTTPS 在 2 分钟内未生效"; exit 1; }
-          echo "✅ HTTPS 已生效"
+          [ "$ok" = "1" ] || { echo "::error::3 分钟内 CDN 还没切到新证书"; exit 1; }
+          echo "✅ 新证书已在线上生效"
           echo "---- 线上证书 ----"
           echo | openssl s_client -connect "$DOMAIN:443" -servername "$DOMAIN" 2>/dev/null \
             | openssl x509 -noout -subject -issuer -dates

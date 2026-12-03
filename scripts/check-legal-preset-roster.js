@@ -65,7 +65,9 @@ const { profileDirOf, PROFILE_NAME } = require(path.join(REPO, 'dist/main/profil
 //
 // 这个故障**没有任何检查会报**（花名册里确实有"法律模式"，只是 id 不对），
 // 所以在这里把三方钉死：任何一处被改动而另两处没跟上，自检立刻失败。
-function presetIdOf(file, re, label) {
+function presetIdOf(file, re, label, optional = false) {
+  // 公开仓不含 lawyer/（付费源码在私有仓）→ 该处跳过，只比对剩下几处
+  if (optional && !fs.existsSync(file)) return null;
   const text = fs.readFileSync(file, 'utf8');
   const m = text.match(re);
   if (!m) fail(`读不出 ${label} 里的预设 id（正则 ${re}）→ ${file}`);
@@ -85,13 +87,17 @@ const idInPlugin = presetIdOf(
   path.join(REPO, 'lawyer/workbench/dsh-plugin-ui-legal-mode/src/client/index.ts'),
   /agentPreset === '([^']+)'/,
   '覆盖层插件',
+  true,
 );
 const idInBundle = presetIdOf(
   path.join(BUNDLE_PAYLOAD, 'dsh-legal-preset', 'cordis.patch.yml'),
   /^ {8}id: ([A-Za-z0-9_-]+)$/m,
   'bundle 产物',
 );
-const ids = { 生成器: idInGenerator, 壳: idInShell, 覆盖层插件: idInPlugin, bundle产物: idInBundle };
+const ids = Object.fromEntries(
+  Object.entries({ 生成器: idInGenerator, 壳: idInShell, 覆盖层插件: idInPlugin, bundle产物: idInBundle })
+    .filter(([, v]) => v !== null),
+);
 const uniq = [...new Set(Object.values(ids))];
 if (uniq.length !== 1) {
   fail('预设 id 三方（四方）不一致 —— 覆盖层会永远不弹：\n' +

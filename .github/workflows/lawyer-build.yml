@@ -211,9 +211,14 @@ jobs:
         with:
           name: lawyer-win
           retention-days: 3
+          # ⚠️ 2026-12-03 补：必须带上 latest.yml（Windows 更新清单）。
+          #    原来只传 *.exe —— 于是每个 Release 都没有 Windows 清单，
+          #    CDN 上的 lawyer-latest.yml 永远停在手工补传的 0.1.11，
+          #    Windows 用户从 0.1.12 起就再也收不到更新。
           path: |
             lawyer/dist/*.exe
             lawyer/dist/*.blockmap
+            lawyer/dist/*.yml
           if-no-files-found: error
 
   build-linux:

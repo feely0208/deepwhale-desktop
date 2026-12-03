@@ -104,20 +104,56 @@ function setDockProgress(value) {
   }
 }
 
-/** mac 专用：把 dmg 下到「下载」目录，返回本地路径；失败返回 null。 */
-async function downloadMacDmg(version, onProgress) {
-  const file = path.join(app.getPath('downloads'), dmgName(version));
+/** 远端 dmg 的字节数；拿不到返回 -1。 */
+async function remoteDmgSize(name) {
   try {
-    // 已下过就不重复下
-    if (fs.existsSync(file) && fs.statSync(file).size > 1024 * 1024) return file;
-    logUpdate(`开始下载 ${dmgName(version)}`);
-    const res = await fetch(`${FEED_BASE}/${dmgName(version)}`);
+    const res = await fetch(`${FEED_BASE}/${name}`, { method: 'HEAD' });
+    if (!res.ok) return -1;
+    const n = Number(res.headers.get('content-length') || '0');
+    return n > 0 ? n : -1;
+  } catch {
+    return -1;
+  }
+}
+
+/**
+ * mac 专用：把 dmg 下到「下载」目录，返回本地路径；失败返回 null。
+ *
+ * ⚠️ 2026-12-03 补（用户实际撞到）：以前只要文件 >1MB 就当"已下过"直接复用，
+ * 下完也不校验。一次截断（141MB 只落了 123MB）就被永久缓存 —— 之后每次点
+ * 「打开安装包」，macOS 都报「未能打开磁盘映像 / 映像已损坏」，用户无法自救，
+ * 因为重下被判成"已经下过了"。
+ * 现在：① 复用前先跟远端 content-length 比总长；② 先写 .part，下完校验字节数，
+ * 对不上就删掉重试一次；③ 校验通过才改名成正式文件。
+ */
+async function downloadMacDmg(version, onProgress) {
+  const name = dmgName(version);
+  const file = path.join(app.getPath('downloads'), name);
+  const part = `${file}.part`;
+  const remote = await remoteDmgSize(name);
+
+  // 已下过：长度对得上才复用；对不上说明是残包，删掉重下
+  if (fs.existsSync(file)) {
+    const size = fs.statSync(file).size;
+    const reusable = remote > 0 ? size === remote : size > 1024 * 1024;
+    if (reusable) return file;
+    logUpdate(`旧安装包不完整（${size}B / 应为 ${remote}B），删除后重下`);
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      /* 删不掉就让后面的写盘失败，走 catch */
+    }
+  }
+
+  const attempt = async () => {
+    logUpdate(`开始下载 ${name}${remote > 0 ? `（${remote} 字节）` : ''}`);
+    const res = await fetch(`${FEED_BASE}/${name}`);
     if (!res.ok || res.body === null) {
       logUpdate(`下载失败：HTTP ${res.status}`);
-      return null;
+      return false;
     }
-    const total = Number(res.headers.get('content-length') || '0');
-    const stream = fs.createWriteStream(file);
+    const total = Number(res.headers.get('content-length') || '0') || remote;
+    const stream = fs.createWriteStream(part);
     let received = 0;
     let last = -1;
     for await (const chunk of res.body) {
@@ -133,12 +169,35 @@ async function downloadMacDmg(version, onProgress) {
       }
     }
     await new Promise((resolve) => stream.end(() => resolve()));
+    const size = fs.existsSync(part) ? fs.statSync(part).size : 0;
+    if (total > 0 && size !== total) {
+      logUpdate(`下载不完整：${size}/${total} 字节`);
+      try { fs.rmSync(part, { force: true }); } catch { /* ignore */ }
+      return false;
+    }
+    if (size <= 1024 * 1024) {
+      logUpdate(`下载结果异常：${size} 字节`);
+      try { fs.rmSync(part, { force: true }); } catch { /* ignore */ }
+      return false;
+    }
+    fs.renameSync(part, file);
+    return true;
+  };
+
+  try {
+    for (let i = 0; i < 2; i += 1) {
+      if (await attempt()) {
+        setDockProgress(-1);
+        return file;
+      }
+      if (i === 0) logUpdate('下载校验未通过，重试一次');
+    }
     setDockProgress(-1);
-    return fs.existsSync(file) && fs.statSync(file).size > 1024 * 1024 ? file : null;
+    return null;
   } catch {
     setDockProgress(-1);
     try {
-      fs.rmSync(file, { force: true });
+      fs.rmSync(part, { force: true });
     } catch {
       /* 清理失败无所谓 */
     }

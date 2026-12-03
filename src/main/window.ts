@@ -1,5 +1,72 @@
 import { BrowserWindow, shell } from 'electron';
+import { spawn } from 'child_process';
+import * as fs from 'fs';
 import * as path from 'path';
+
+/**
+ * 拉起「律师端」时**必须从环境里剔掉的变量**（2026-12-03 用户实测撞到）。
+ *
+ * 为什么：我们的 DSH 宿主子进程本身带着 `ELECTRON_RUN_AS_NODE=1`（用它把 Electron
+ * 当 node 跑）。只要拉起律师端的那个进程环境里有它，律师端一启动就会被当成 Node：
+ * 表现是弹一张 Electron 欢迎页（"To run a local app…"）或者启动几秒自己退出。
+ * 从用户界面点按钮通常走 Electron 主进程、不继承这些变量；但只要拉起动作发生在我们
+ * 自己的 spawn/自动化里就会中招，所以这里统一清掉，不做"哪种路径才需要"的假设。
+ */
+const ELECTRON_ENV_TO_STRIP = [
+  'ELECTRON_RUN_AS_NODE',
+  'ELECTRON_NO_ATTACH_CONSOLE',
+  'ELECTRON_FORCE_IS_PACKAGED',
+  'ELECTRON_ENABLE_LOGGING',
+  'ELECTRON_ENABLE_STACK_DUMPING',
+  'ELECTRON_OVERRIDE_DIST_PATH',
+  'ELECTRON_DEFAULT_ERROR_MODE',
+];
+
+/** 律师端常见安装位置（按路径直接打开，绕开深链接注册表的坑）。 */
+const LAWYER_APP_CANDIDATES = ['/Applications/深鲸·律师端.app'];
+
+function cleanElectronEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of ELECTRON_ENV_TO_STRIP) delete env[key];
+  return env;
+}
+
+/**
+ * 打开律师端：优先**按 .app 路径**（`open -a <app> <url>`），失败才退回深链接。
+ *
+ * 为什么不直接用深链接（2026-12-03 用户机器上三份注册互相抢：
+ * DMG 卷、Downloads 副本、/Applications 各注册了一次，旧的指向已不存在的路径）：
+ * 按路径打开不受注册表影响，且能自己控制子进程环境（清掉 ELECTRON_*），
+ * 顺带拿到真实的退出码用于报错。
+ */
+function openLawyerApp(url: string, onError: (error: unknown) => void): void {
+  const appPath = process.platform === 'darwin'
+    ? LAWYER_APP_CANDIDATES.find((p) => {
+        try {
+          return fs.existsSync(p);
+        } catch {
+          return false;
+        }
+      })
+    : undefined;
+
+  if (appPath) {
+    const child = spawn('open', ['-a', appPath, url], {
+      env: cleanElectronEnv(),
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.on('error', onError);
+    child.on('exit', (code) => {
+      if (code !== 0) onError(new Error(`open -a 退出码 ${code}`));
+    });
+    child.unref();
+    return;
+  }
+
+  // 没装在默认位置：退回深链接（mac 走 LaunchServices，其它平台由系统接管）
+  shell.openExternal(url).catch(onError);
+}
 
 export interface MainWindowOptions {
   port: number;
@@ -71,6 +138,13 @@ export function createMainWindow(options: MainWindowOptions): BrowserWindow {
     //    真正的授权页是 DeepSeek Platform（nodeIntegration 已关闭，无提权风险）。
     if (url === 'about:blank') {
       return { action: 'allow' };
+    }
+    if (/^deepwhale-law:/i.test(url)) {
+      openLawyerApp(url, (error: unknown) => {
+        console.error('[window] 拉起律师端失败:', url, error);
+        options.onOpenExternalFailed?.(url, error);
+      });
+      return { action: 'deny' };
     }
     shell.openExternal(url).catch((error: unknown) => {
       console.error('[window] 交系统打开失败:', url, error);
